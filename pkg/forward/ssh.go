@@ -68,11 +68,11 @@ func (s *SSHForward) forward(conn net.Conn) {
 	}
 	go func() {
 		defer proxyCon.Close()
-		if _, err = io.Copy(proxyCon, conn); err != nil && err != io.EOF {
+		if _, err := io.Copy(proxyCon, conn); err != nil && err != io.EOF {
 			logger.Errorf("io.Copy local-> proxy err: %s\n", err)
 		}
 	}()
-	if _, err = io.Copy(conn, proxyCon); err != nil && err != io.EOF {
+	if _, err := io.Copy(conn, proxyCon); err != nil && err != io.EOF {
 		logger.Errorf("io.Copy proxy -> local err: %s\n", err)
 	}
 }
