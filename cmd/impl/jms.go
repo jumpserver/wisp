@@ -17,23 +17,25 @@ import (
 )
 
 func NewJMServer(apiClient *service.JMService, uploader *common.UploaderService,
-	beat *common.BeatService) *JMServer {
+	beat *common.BeatService, forwardBindHost string) *JMServer {
 	return &JMServer{
-		apiClient:    apiClient,
-		uploader:     uploader,
-		beat:         beat,
-		forwardStore: common.NewForwardCache(),
-		tokenTickets: common.NewTokenTicketCache(),
+		apiClient:       apiClient,
+		uploader:        uploader,
+		beat:            beat,
+		forwardStore:    common.NewForwardCache(),
+		tokenTickets:    common.NewTokenTicketCache(),
+		forwardBindHost: forwardBindHost,
 	}
 }
 
 type JMServer struct {
 	pb.UnimplementedServiceServer
-	apiClient    *service.JMService
-	uploader     *common.UploaderService
-	beat         *common.BeatService
-	forwardStore *common.ForwardCache
-	tokenTickets *common.TokenTicketCache
+	apiClient       *service.JMService
+	uploader        *common.UploaderService
+	beat            *common.BeatService
+	forwardStore    *common.ForwardCache
+	tokenTickets    *common.TokenTicketCache
+	forwardBindHost string
 }
 
 func (j *JMServer) GetTokenAuthInfo(ctx context.Context, req *pb.TokenRequest) (*pb.TokenResponse, error) {
@@ -338,8 +340,9 @@ func (j *JMServer) CreateForward(ctx context.Context, req *pb.ForwardRequest) (*
 		}, nil
 	}
 	forwardProxy := forward.SSHForward{
-		Client:  client,
-		DstAddr: dstAddr,
+		Client:   client,
+		DstAddr:  dstAddr,
+		BindHost: j.forwardBindHost,
 	}
 	if err = forwardProxy.Start(); err != nil {
 		status.Err = err.Error()

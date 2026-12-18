@@ -58,7 +58,7 @@ var rootCmd = &cobra.Command{
 			go beat.KeepCheckTokens()
 		}
 		ctx := common.GetSignalCtx()
-		grpcImplSrv := impl.NewJMServer(apiClient, uploader, beat)
+		grpcImplSrv := impl.NewJMServer(apiClient, uploader, beat, conf.ForwardBindHost)
 		srv := NewServer(addr, grpcImplSrv)
 		{
 			go RunServer(ctx, srv)

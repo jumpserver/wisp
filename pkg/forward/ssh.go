@@ -10,15 +10,20 @@ import (
 )
 
 type SSHForward struct {
-	Client  *ssh.Client
-	DstAddr string
+	Client   *ssh.Client
+	DstAddr  string
+	BindHost string
 
 	ln   net.Listener
 	addr *net.TCPAddr
 }
 
 func (s *SSHForward) Start() error {
-	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	bindHost := s.BindHost
+	if bindHost == "" {
+		bindHost = "127.0.0.1"
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(bindHost, "0"))
 	if err != nil {
 		return err
 	}
