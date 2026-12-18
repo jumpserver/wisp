@@ -4,6 +4,8 @@
 # BOOTSTRAP_TOKEN: abcd
 # BIND_HOST: 0.0.0.0
 # BIND_PORT: 9090
+# 数据库代理临时转发端口的监听地址，默认仅本机可访问；独立部署需要外部访问时再显式修改
+# FORWARD_BIND_HOST: 127.0.0.1
 # LOG_LEVEL: INFO
 
 # 默认是启动程序的当前目录
