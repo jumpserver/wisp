@@ -59,7 +59,10 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	var status atomic.Int32
 	var firstIDs atomic.Value
 	tail := &CommandCount{}
-	var notified atomic.Bool
+	alert := &model.Command{SessionID: modelCommon.UUID(), RiskLevel: model.WarningLevel,
+		CmdFilterAclId: modelCommon.UUID(), CmdGroupId: modelCommon.UUID()}
+	var alertAttempts atomic.Int32
+	retried, release := make(chan struct{}), make(chan struct{})
 	reports := make(chan map[string]any, 20)
 	invalid := modelCommon.UUID()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -70,13 +73,29 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			return
 		}
 		if r.URL.Path == service.NotificationCommandURL {
-			if tail.stored.Load() != 1 || notified.Swap(true) {
-				t.Error("expected one notification after the shutdown upload")
+			var alerts []model.Command
+			if json.NewDecoder(r.Body).Decode(&alerts) != nil || len(alerts) != 1 || alerts[0].CmdGroupId != alert.CmdGroupId {
+				t.Error("expected only the matched ACL warning")
+			}
+			switch alertAttempts.Add(1) {
+			case 1:
+				if status.Load() != 0 {
+					t.Error("notification preceded the shutdown upload")
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 2:
+				close(retried)
+				<-release // A slow retry must not extend Stop.
+			default:
+				t.Error("duplicate notification")
 			}
 			return
 		}
 		if r.Method == http.MethodPost {
 			if code := status.Load(); code != 0 {
+				if code == http.StatusBadGateway {
+					status.Store(0) // Fail the first shutdown upload only.
+				}
 				w.WriteHeader(int(code))
 				return
 			}
@@ -131,6 +150,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 		})
 	}))
 	defer server.Close()
+	defer close(release)
 	client, err := service.NewAuthJMService(service.JMSCoreHost(server.URL))
 	if err != nil {
 		t.Fatal(err)
@@ -221,13 +241,26 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	retry := &CommandCount{}
 	queueCommand(t, u, "retry-on-stop", retry)
 	u.flushCommands(t.Context())
-	status.Store(0)
-	if err := u.UploadCommand(t.Context(), &model.Command{SessionID: "tail", RiskLevel: model.WarningLevel}, tail); err != nil {
-		t.Fatal(err)
+	status.Store(http.StatusBadGateway)
+	local := &model.Command{SessionID: alert.SessionID, RiskLevel: model.RejectLevel}
+	for _, cmd := range []*model.Command{local, alert} {
+		if err := u.UploadCommand(t.Context(), cmd, tail); err != nil {
+			t.Fatal(err)
+		}
 	}
 	u.Stop()
-	if retry.stored.Load() != 1 || !notified.Load() || tail.pending.Load() != 0 {
-		t.Fatal("shutdown lost the retry, last command or alert")
+	if retry.stored.Load() != 1 || tail.stored.Load() != 2 || tail.pending.Load() != 0 {
+		t.Fatal("filtering alerts lost an audit record")
+	}
+	select {
+	case <-retried:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not retry the failed notification")
+	}
+	select {
+	case <-u.expired:
+		t.Fatal("shutdown waited for the notification retry")
+	default:
 	}
 
 	t.Run("shutdown isolates rejected commands across batches", func(t *testing.T) {

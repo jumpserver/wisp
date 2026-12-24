@@ -112,11 +112,18 @@ func (u *UploaderService) GetTerminalSetting() model.TerminalConfig {
 
 const commandBatchSize = 5
 
+func canNotifyCommand(command *model.Command) bool {
+	validID := func(id string) bool { return len(id) == 36 && modelCommon.IsUUID(id) }
+	return command.RiskLevel >= model.WarningLevel && command.RiskLevel < model.ReviewAccept &&
+		validID(command.CmdFilterAclId) && validID(command.CmdGroupId) && validID(command.SessionID)
+}
+
 func (u *UploaderService) run() {
 	batch := make([]commandUpload, 0, 10)
 	var notifications []*model.Command
+	var shutdownAlerts []commandNotification
 	appendCommand := func(p commandUpload) {
-		if p.RiskLevel >= model.WarningLevel && p.RiskLevel <= model.ReviewReject {
+		if canNotifyCommand(p.Command) {
 			notifications = append(notifications, p.Command)
 		}
 		batch = append(batch, p)
@@ -161,13 +168,15 @@ running:
 		}
 		batchFlushed = flushed != nil
 		if len(notifications) > 0 {
+			alert := u.notifyCommands(notifications)
 			select {
-			case err := <-u.notifyCommands(notifications):
+			case err := <-alert.done:
 				if err == nil {
 					notifications = notifications[:0]
 				}
 			case <-u.closed:
 				// The in-flight request owns this slice until it returns.
+				shutdownAlerts = append(shutdownAlerts, alert)
 				notifications = nil
 				break running
 			}
@@ -204,26 +213,44 @@ running:
 		}
 	}
 	for round := 0; len(batch) > 0 && waitForUpload(retryAt, u.expired); round++ {
+		for _, alert := range shutdownAlerts {
+			alert.retryIfFailed()
+		}
 		batch = u.drainCommands(u.getCommandBackend(), batch, round)
 		if round == 0 && len(notifications) > 0 {
-			u.notifyCommands(notifications)
+			shutdownAlerts = append(shutdownAlerts, u.notifyCommands(notifications))
 		}
 		retryAt = commandRetryTime(round + 1)
 	}
 }
 
-// The SDK cannot cancel a notification. Stop waits for it within the same
-// deadline, but the uploader can drain commands while the request is in flight.
-func (u *UploaderService) notifyCommands(commands []*model.Command) <-chan error {
+type commandNotification struct {
+	done <-chan error
+	send func()
+}
+
+// Reuse command retry rounds without making Stop wait for another request.
+func (n commandNotification) retryIfFailed() {
+	select {
+	case err := <-n.done:
+		if err != nil {
+			go n.send()
+		}
+	default:
+	}
+}
+
+func (u *UploaderService) notifyCommands(commands []*model.Command) commandNotification {
 	done := make(chan error, 1)
-	u.wg.Go(func() {
+	send := func() {
 		err := u.apiClient.NotifyCommand(commands)
 		if err != nil {
 			logger.Errorf("Uploader service command notify err: %s", err)
 		}
 		done <- err
-	})
-	return done
+	}
+	u.wg.Go(send)
+	return commandNotification{done: done, send: send}
 }
 
 func commandRetryTime(failures int) time.Time {
