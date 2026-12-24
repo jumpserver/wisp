@@ -1,7 +1,7 @@
 package cmd
 
 import (
-	"context"
+	"fmt"
 	"net"
 	"path/filepath"
 	"time"
@@ -37,7 +37,8 @@ var rootCmd = &cobra.Command{
 	Use:   "wisp",
 	Short: "wisp is a grpc server to proxy JumpServer HTTP APIs",
 	Long:  `A grpc server make easy to work with JumpServer HTTP APIs.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cmd.SilenceUsage, cmd.SilenceErrors = true, true
 		initConfig()
 		initLogger()
 		conf := config.Get()
@@ -45,7 +46,7 @@ var rootCmd = &cobra.Command{
 		apiClient := common.MustJMService(&conf)
 		cfg, err := apiClient.GetTerminalConfig()
 		if err != nil {
-			logger.Fatalf("Get Terminal Cfg failed: %s", err)
+			return fmt.Errorf("get terminal config: %w", err)
 		}
 		uploader := common.NewUploader(apiClient, &cfg)
 		{
@@ -64,31 +65,18 @@ var rootCmd = &cobra.Command{
 			go RunServer(ctx, srv)
 			time.Sleep(time.Second)
 		}
-		{
-			//  子进程启动
-			if conf.ExecuteProgram != "" {
-				subProcess := process.New(conf.RootPath, conf.ExecuteProgram)
-				logger.Infof("start subprocess: %s", conf.ExecuteProgram)
-				startProcess(ctx, subProcess)
-				// 子进程退出，srv 结束
-				srv.Stop()
-			}
+		if conf.ExecuteProgram != "" {
+			logger.Infof("start subprocess: %s", conf.ExecuteProgram)
+			// Return child errors only after pending RPCs and the uploader drain.
+			err = process.NewContext(ctx, conf.RootPath, conf.ExecuteProgram).Start()
+			srv.Stop()
 		}
 		srv.Wait()
+		return err
 	}}
 
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
-		logger.Fatal(err)
-	}
-}
-
-func startProcess(ctx context.Context, subProcess *process.Process) {
-	go func() {
-		<-ctx.Done()
-		subProcess.Stop()
-	}()
-	if err := subProcess.Start(); err != nil {
 		logger.Fatal(err)
 	}
 }

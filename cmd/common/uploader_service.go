@@ -25,6 +25,7 @@ func NewUploader(apiClient *service.JMService,
 		apiClient:   apiClient,
 		receipts:    storage.NewCommandReceiptStorage(apiClient),
 		closed:      make(chan struct{}),
+		expired:     make(chan struct{}),
 	}
 	uploader.updateBackendCfg(cfg)
 	return &uploader
@@ -33,12 +34,14 @@ func NewUploader(apiClient *service.JMService,
 type UploaderService struct {
 	commandChan chan commandUpload
 	closed      chan struct{}
+	expired     chan struct{}
 	apiClient   *service.JMService
 	receipts    *storage.CommandReceiptStorage
 
 	terminalCfg atomic.Value // *model.TerminalConfig
 
-	wg sync.WaitGroup
+	wg       sync.WaitGroup
+	stopOnce sync.Once
 }
 
 type CommandCount struct {
@@ -119,6 +122,8 @@ func (u *UploaderService) run() {
 	defer ticker.Stop()
 	defer u.wg.Done()
 	failures := 0
+	var retryAt time.Time
+	var batchFlushed bool
 	var flushed chan struct{}
 	for {
 		if flushed != nil {
@@ -139,8 +144,13 @@ func (u *UploaderService) run() {
 		case p := <-u.commandChan:
 			if p.flushed != nil {
 				flushed = p.flushed
+				// Concurrent session closes share one attempt for an unchanged batch.
+				if batchFlushed && time.Now().Before(retryAt) {
+					continue
+				}
 				break
 			}
+			batchFlushed = false
 			appendCommand(p)
 			if len(batch) < 5 {
 				continue
@@ -150,12 +160,25 @@ func (u *UploaderService) run() {
 		if len(batch) == 0 {
 			continue
 		}
+		if delay := time.Until(retryAt); delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-u.expired:
+				return
+			}
+		}
+		batchFlushed = flushed != nil
 		if len(notifications) > 0 {
 			if err := u.apiClient.NotifyCommand(notifications); err == nil {
 				notifications = notifications[:0]
 			} else {
 				logger.Errorf("Uploader service command notify err: %s", err)
 			}
+		}
+		select {
+		case <-u.expired:
+			return
+		default:
 		}
 		batch = u.uploadCommands(u.getCommandBackend(), batch)
 		if len(batch) > 0 {
@@ -171,11 +194,7 @@ func (u *UploaderService) run() {
 			failures = 0
 			continue
 		}
-		select {
-		case <-u.closed:
-			time.Sleep(100 * time.Millisecond << min(failures-1, 4))
-		default:
-		}
+		retryAt = time.Now().Add(100 * time.Millisecond << min(failures-1, 4))
 	}
 }
 
@@ -349,10 +368,11 @@ func (u *UploaderService) FinishSession(ctx context.Context, sid string, end mod
 	if count.pending.Load() > 0 {
 		u.flushCommands(ctx)
 	}
-	return count.report(u.apiClient, sid, end)
+	_, err := count.report(u.apiClient, sid, end)
+	return err
 }
 
-func (c *CommandCount) report(client *service.JMService, sid string, end modelCommon.UTCTime) error {
+func (c *CommandCount) report(client *service.JMService, sid string, end modelCommon.UTCTime) (stop bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.end.IsZero() {
@@ -360,7 +380,7 @@ func (c *CommandCount) report(client *service.JMService, sid string, end modelCo
 	}
 	amount := c.stored.Load()
 	if c.end.IsZero() || (c.finished && !c.dirty.Load()) {
-		return nil
+		return false, nil
 	}
 	var dateEnd *modelCommon.UTCTime
 	if !c.finished {
@@ -371,15 +391,16 @@ func (c *CommandCount) report(client *service.JMService, sid string, end modelCo
 	c.fileMu.Lock()
 	defer c.fileMu.Unlock()
 	if err != nil {
-		c.dirty.Store(c.stored.Load() != amount || retryCommandReport(resp))
-		return err
+		retry, stop := commandReportFailure(resp)
+		c.dirty.Store(c.stored.Load() != amount || retry)
+		return stop, err
 	}
 	c.finished = true
 	if c.stored.Load() == amount {
 		c.dirty.Store(false)
 		clearCommandCount(c.path)
 	}
-	return nil
+	return false, nil
 }
 
 func (u *UploaderService) UploadRemainReplays(replayDir string) {
@@ -479,13 +500,21 @@ func scanRemainReplays(apiClient *service.JMService, replayDir string) map[strin
 }
 
 func (u *UploaderService) Stop() {
-	select {
-	case <-u.closed:
-	default:
+	u.stopOnce.Do(func() {
 		close(u.closed)
-	}
-	u.wg.Wait()
-	logger.Info("Uploader service stop")
+		done := make(chan struct{})
+		go func() {
+			u.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+			logger.Info("Uploader service stop")
+		case <-time.After(5 * time.Second):
+			close(u.expired)
+			logger.Warn("Uploader shutdown timed out")
+		}
+	})
 }
 
 func HaveFile(src string) bool {

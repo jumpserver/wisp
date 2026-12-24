@@ -1,6 +1,7 @@
 package process
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"strings"
@@ -8,8 +9,12 @@ import (
 )
 
 func New(workDir, commandStr string) *Process {
+	return NewContext(context.Background(), workDir, commandStr)
+}
+
+func NewContext(ctx context.Context, workDir, commandStr string) *Process {
 	commands := ParseCommandLine(commandStr)
-	cmd := exec.Command(commands[0], commands[1:]...)
+	cmd := exec.CommandContext(ctx, commands[0], commands[1:]...)
 	cmd.Dir = workDir
 	if os.Getenv("WISP_TRACE_PROCESS") == "1" {
 		cmd.Stdout = os.Stdout

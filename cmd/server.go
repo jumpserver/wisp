@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -27,38 +28,35 @@ type Server struct {
 	impService pb.ServiceServer
 	grpcSrv    *grpc.Server
 
-	ln net.Listener
-
 	once sync.Once
 	done chan struct{}
 }
 
-func (s *Server) Run() (err error) {
-	s.ln, err = net.Listen("tcp", s.addr)
+func (s *Server) Run() error {
+	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		return err
 	}
 	logger.Infof("Listen on: %s", s.addr)
-	err = s.grpcSrv.Serve(s.ln)
-	return err
+	return s.grpcSrv.Serve(ln)
 }
 
 func (s *Server) Stop() {
-	select {
-	case <-s.done:
-		logger.Info("Server already stop")
-	default:
-		s.once.Do(func() {
-			if s.grpcSrv != nil {
-				s.grpcSrv.GracefulStop()
-			}
-			if s.ln != nil {
-				_ = s.ln.Close()
-			}
-			close(s.done)
-		})
-		logger.Info("Server stop")
-	}
+	s.once.Do(func() {
+		// Long-lived task streams must not prevent the uploader from draining.
+		drained := make(chan struct{})
+		go func() {
+			s.grpcSrv.GracefulStop()
+			close(drained)
+		}()
+		select {
+		case <-drained:
+		case <-time.After(3 * time.Second):
+			logger.Warn("gRPC shutdown timed out")
+			go s.grpcSrv.Stop()
+		}
+		close(s.done)
+	})
 }
 
 func (s *Server) Wait() {

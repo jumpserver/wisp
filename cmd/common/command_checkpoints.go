@@ -108,10 +108,9 @@ func (c *commandCheckpoints) recover(client *service.JMService, budget int) (una
 			return budget > 0
 		}
 		logger.Errorf("Recover session %s command count: %v", sid, err)
-		if retryCommandReport(resp) {
+		if retry, stop := commandReportFailure(resp); retry {
 			unavailable = true
-			// A bad acknowledgement for one session must not block the others.
-			return resp != nil && resp.StatusCode < 400 && budget > 0
+			return !stop && budget > 0
 		} else if err := os.Rename(path, c.path(sid)); err != nil {
 			// Leave a rejected count for the next startup, outside heartbeat retries.
 			logger.Errorf("Retain rejected command count: %v", err)
@@ -124,10 +123,11 @@ func (c *commandCheckpoints) recover(client *service.JMService, budget int) (una
 	return unavailable
 }
 
-// A success status without a valid SDK acknowledgement also needs a retry.
-func retryCommandReport(resp *http.Response) bool {
-	return resp == nil || resp.StatusCode < 400 || resp.StatusCode >= 500 ||
+// An invalid acknowledgement needs a retry, but only an outage stops the batch.
+func commandReportFailure(resp *http.Response) (retry, stop bool) {
+	stop = resp == nil || resp.StatusCode >= 500 ||
 		resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests
+	return stop || resp.StatusCode < 400, stop
 }
 
 func visitCommandCounts(dir string, visit func(sid, path string) bool) bool {

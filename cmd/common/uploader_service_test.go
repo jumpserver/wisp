@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	modelCommon "github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
@@ -69,6 +71,9 @@ func TestFinishSessionCommandCount(t *testing.T) {
 		}
 		reports <- body
 		if code := status.Load(); code != 0 {
+			if code == http.StatusNoContent {
+				status.Store(0) // Only one session misses its acknowledgement.
+			}
 			w.WriteHeader(int(code))
 			return
 		}
@@ -99,7 +104,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			t.Fatalf("session %s: %v", sid, report)
 		}
 	}
-	// The first batch fails, then the finish marker retries it immediately.
+	// The first batch fails, then the finish marker retries with the same IDs.
 	for _, sid := range []string{"a", "b", "a", "b", "a"} {
 		u.UploadCommand(&model.Command{SessionID: sid}, beat.CommandCount(sid))
 	}
@@ -164,25 +169,16 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	finish("null", 0.0)
 
 	u.updateBackendCfg(&model.TerminalConfig{})
-	// A persistent rejection must only evict the oldest unconfirmed command.
 	status.Store(http.StatusBadRequest)
-	oldest, next := &CommandCount{}, &CommandCount{}
-	u.UploadCommand(&model.Command{SessionID: "oldest"}, oldest)
-	u.UploadCommand(&model.Command{SessionID: "next"}, next)
-	for range 7 {
-		u.flushCommands(t.Context())
-	}
-	status.Store(0)
+	retry := &CommandCount{}
+	u.UploadCommand(&model.Command{SessionID: "retry-on-stop"}, retry)
 	u.flushCommands(t.Context())
-	if oldest.pending.Load() != 0 || oldest.stored.Load() != 0 || next.stored.Load() != 1 {
-		t.Fatal("rejected batch did not preserve the next command")
-	}
-
+	status.Store(0)
 	count := &CommandCount{}
 	u.UploadCommand(&model.Command{SessionID: "tail"}, count)
 	u.Stop()
-	if count.stored.Load() != 1 || count.pending.Load() != 0 {
-		t.Fatal("shutdown lost the last command")
+	if retry.stored.Load() != 1 || count.stored.Load() != 1 || count.pending.Load() != 0 {
+		t.Fatal("shutdown lost the retry or the last command")
 	}
 
 	t.Run("heartbeat retry budget", func(t *testing.T) {
@@ -199,7 +195,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			case i < 6:
 				c.pending.Add(1)
 				late = append(late, c)
-			case i < 16:
+			case i < 15:
 				c.dirty.Store(true)
 			}
 		}
@@ -211,9 +207,9 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			t.Fatal("expected retries to stop on a Core outage")
 		}
 		<-reports
-		status.Store(0)
-		if b.reportRecent() || len(reports) != 10 {
-			t.Fatalf("unexpected heartbeat retry count: %d", len(reports))
+		status.Store(http.StatusNoContent)
+		if !b.reportRecent() || len(reports) != 10 {
+			t.Fatal("unconfirmed reports should back off without blocking disk recovery")
 		}
 		recovered := 0
 		for range 10 {
@@ -222,8 +218,36 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			}
 		}
 		b.reportRecent()
-		if recovered == 0 || len(reports) != 6 || b.needsReport() {
+		if recovered != 5 || len(reports) != 6 || b.needsReport() {
 			t.Fatal("pending files and recent sessions must both make progress")
+		}
+	})
+}
+
+func TestFlushRetryBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A non-HTTP scheme fails immediately without real network I/O.
+		client, err := service.NewAuthJMService(service.JMSCoreHost("offline://core"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := NewUploader(client, &model.TerminalConfig{})
+		u.Start()
+		defer u.Stop()
+		oldest, next := &CommandCount{}, &CommandCount{}
+		u.UploadCommand(&model.Command{SessionID: "first"}, oldest)
+		u.UploadCommand(&model.Command{SessionID: "second"}, next)
+		for range 7 {
+			u.flushCommands(t.Context())
+		}
+		if oldest.pending.Load() != 1 {
+			t.Fatal("repeated closes consumed the upload retry budget")
+		}
+		// The initial flush plus six periodic retries evicts only the oldest.
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if oldest.pending.Load() != 0 || oldest.stored.Load() != 0 || next.pending.Load() != 1 {
+			t.Fatal("expected only the oldest unconfirmed command to be dropped")
 		}
 	})
 }
