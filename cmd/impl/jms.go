@@ -98,32 +98,40 @@ func (j *JMServer) RenewToken(ctx context.Context, req *pb.TokenRequest) (*pb.St
 }
 
 func (j *JMServer) CreateSession(ctx context.Context, req *pb.SessionCreateRequest) (*pb.SessionCreateResponse, error) {
-	var (
-		status pb.Status
-	)
-	apiSess := ConvertToSession(req.Data)
-	apiResp, err := j.apiClient.CreateSession(apiSess)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	apiResp, err := j.apiClient.CreateSession(ConvertToSession(req.Data))
 	if err != nil {
 		logger.Errorf("Create session failed: %s", err.Error())
-		status.Err = err.Error()
-		return &pb.SessionCreateResponse{Status: &status}, nil
+		return &pb.SessionCreateResponse{Status: &pb.Status{Err: err.Error()}}, nil
 	}
-	if ticketID, ok := j.tokenTickets.Take(req.Data.TokenId); ok {
-		msg := fmt.Sprintf("Create session %s ticket %s relation", apiResp.ID, ticketID)
-		logger.Info(msg)
-		if err = j.apiClient.CreateSessionTicketRelation(apiResp.ID, ticketID); err != nil {
-			logger.Errorf("%s failed: %s", msg, err)
+	// Core can finish creating a session after the caller has stopped waiting.
+	if err := ctx.Err(); err != nil {
+		if _, closeErr := j.apiClient.SessionDisconnect(apiResp.ID); closeErr != nil {
+			logger.Errorf("Close canceled session %s failed: %s", apiResp.ID, closeErr)
 		}
+		return nil, err
 	}
-	status.Ok = true
-	sessionToken := common.SessionToken{
+	j.beat.StoreSessionId(&common.SessionToken{
 		Session: apiResp,
 		TokenId: req.Data.TokenId,
+	})
+	if ticketID, ok := j.tokenTickets.Take(req.Data.TokenId); ok {
+		go j.linkSessionTicket(apiResp.ID, ticketID)
 	}
-	j.beat.StoreSessionId(&sessionToken)
-	logger.Debugf("Creat session %s", apiSess.ID)
-	return &pb.SessionCreateResponse{Status: &status,
-		Data: ConvertToProtobufSession(apiResp)}, nil
+	logger.Debugf("Create session %s", apiResp.ID)
+	return &pb.SessionCreateResponse{
+		Status: &pb.Status{Ok: true},
+		Data:   ConvertToProtobufSession(apiResp),
+	}, nil
+}
+
+func (j *JMServer) linkSessionTicket(sessionID, ticketID string) {
+	logger.Infof("Create session %s ticket %s relation", sessionID, ticketID)
+	if err := j.apiClient.CreateSessionTicketRelation(sessionID, ticketID); err != nil {
+		logger.Errorf("Link session %s to ticket %s failed: %s", sessionID, ticketID, err)
+	}
 }
 
 func (j *JMServer) FinishSession(ctx context.Context, req *pb.SessionFinishRequest) (*pb.SessionFinishResp, error) {
