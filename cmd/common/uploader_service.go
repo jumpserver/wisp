@@ -110,6 +110,8 @@ func (u *UploaderService) GetTerminalSetting() model.TerminalConfig {
 	return *cfg
 }
 
+const commandBatchSize = 5
+
 func (u *UploaderService) run() {
 	batch := make([]commandUpload, 0, 10)
 	var notifications []*model.Command
@@ -153,7 +155,7 @@ func (u *UploaderService) run() {
 			}
 			batchFlushed = false
 			appendCommand(p)
-			if len(batch) < 5 {
+			if len(batch) < commandBatchSize {
 				continue
 			}
 		case <-ticker.C:
@@ -161,12 +163,8 @@ func (u *UploaderService) run() {
 		if len(batch) == 0 {
 			continue
 		}
-		if delay := time.Until(retryAt); delay > 0 {
-			select {
-			case <-time.After(delay):
-			case <-u.expired:
-				return
-			}
+		if !u.waitForUpload(retryAt) {
+			return
 		}
 		batchFlushed = flushed != nil
 		if len(notifications) > 0 {
@@ -176,12 +174,13 @@ func (u *UploaderService) run() {
 				logger.Errorf("Uploader service command notify err: %s", err)
 			}
 		}
+		store := u.getCommandBackend()
 		select {
-		case <-u.expired:
-			return
+		case <-u.closed:
+			batch = u.drainCommands(store, batch, failures > 0)
 		default:
+			batch = u.uploadCommands(store, batch)
 		}
-		batch = u.uploadCommands(u.getCommandBackend(), batch)
 		if len(batch) > 0 {
 			failures++
 			// Like KoKo, drop only the oldest unconfirmed execution after six retries.
@@ -195,8 +194,57 @@ func (u *UploaderService) run() {
 			failures = 0
 			continue
 		}
-		retryAt = time.Now().Add(100 * time.Millisecond << min(failures-1, 4))
+		retryAt = commandRetryTime(failures)
 	}
+}
+
+func commandRetryTime(failures int) time.Time {
+	return time.Now().Add(100 * time.Millisecond << min(failures-1, 4))
+}
+
+func (u *UploaderService) waitForUpload(at time.Time) bool {
+	if delay := time.Until(at); delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-u.expired:
+			return false
+		}
+	}
+	select {
+	case <-u.expired:
+		return false
+	default:
+		return true
+	}
+}
+
+// Give each batch a turn before retrying. Isolate the last failed batch
+// so a single rejected command cannot hold back its valid neighbours.
+func (u *UploaderService) drainCommands(store storage.CommandStorage, batch []commandUpload, retrying bool) []commandUpload {
+	size := commandBatchSize
+	if retrying && len(batch) <= size {
+		size = 1
+	}
+	failures := 0
+	var next time.Time
+	retry := batch[:0]
+	for part := range slices.Chunk(batch, size) {
+		if !u.waitForUpload(next) {
+			break
+		}
+		failed := u.uploadCommands(store, part)
+		if len(failed) == 0 {
+			failures = 0
+			continue
+		}
+		retry = append(retry, failed...)
+		// Probe the next batch immediately, then back off on consecutive failures.
+		failures++
+		if failures > 1 {
+			next = commandRetryTime(failures - 1)
+		}
+	}
+	return retry
 }
 
 // Return only commands safe to retry, in their original order.

@@ -79,6 +79,10 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			}
 			var ids []string
 			for _, event := range events {
+				if event.SessionID == "reject" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
 				if !modelCommon.IsUUID(event.ID) || slices.Contains(ids, event.ID) {
 					t.Error("expected unique execution IDs")
 				}
@@ -216,6 +220,26 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	if retry.stored.Load() != 1 || count.stored.Load() != 1 || count.pending.Load() != 0 {
 		t.Fatal("shutdown lost the retry or the last command")
 	}
+
+	t.Run("shutdown isolates a rejected command", func(t *testing.T) {
+		batch := make([]commandUpload, 2*commandBatchSize+1)
+		count := &CommandCount{}
+		count.pending.Store(int64(len(batch)))
+		for i := range batch {
+			batch[i] = commandUpload{Command: &model.Command{SessionID: "tail"}, count: count}
+		}
+		batch[0].SessionID = "reject"
+		store := u.getCommandBackend()
+		pending := u.drainCommands(store, batch, false)
+		if len(pending) != commandBatchSize || count.stored.Load() != int64(len(batch)-commandBatchSize) {
+			t.Fatal("a failed first batch blocked later batches")
+		}
+		id := pending[0].id
+		pending = u.drainCommands(store, pending, true)
+		if len(pending) != 1 || pending[0].id != id || count.pending.Load() != 1 || count.stored.Load() != int64(len(batch)-1) {
+			t.Fatal("shutdown retry lost or double-counted commands")
+		}
+	})
 
 	t.Run("heartbeat retry budget", func(t *testing.T) {
 		b := NewBeatService(client, t.TempDir())
