@@ -156,14 +156,12 @@ func (j *JMServer) UploadReplayFile(ctx context.Context, req *pb.ReplayRequest) 
 }
 
 func (j *JMServer) UploadCommand(ctx context.Context, req *pb.CommandRequest) (*pb.CommandResponse, error) {
-	var (
-		status pb.Status
-	)
 	cmd := ConvertToCommand(req)
-	j.uploader.UploadCommand(&cmd, j.beat.CommandCount(cmd.SessionID))
-	status.Ok = true
+	if err := j.uploader.UploadCommand(ctx, &cmd, j.beat.CommandCount(cmd.SessionID)); err != nil {
+		return nil, err
+	}
 	logger.Debugf("Upload command session %s %s", req.Sid, req.Asset)
-	return &pb.CommandResponse{Status: &status}, nil
+	return &pb.CommandResponse{Status: &pb.Status{Ok: true}}, nil
 }
 
 func (j *JMServer) DispatchTask(stream pb.Service_DispatchTaskServer) error {

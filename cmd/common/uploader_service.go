@@ -3,6 +3,7 @@ package common
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,7 +22,7 @@ import (
 func NewUploader(apiClient *service.JMService,
 	cfg *model.TerminalConfig) *UploaderService {
 	uploader := UploaderService{
-		commandChan: make(chan commandUpload, 10),
+		commandChan: make(chan commandUpload, 128),
 		apiClient:   apiClient,
 		receipts:    storage.NewCommandReceiptStorage(apiClient),
 		closed:      make(chan struct{}),
@@ -316,14 +317,28 @@ func (u *UploaderService) UploadReplay(sid, replayPath string) error {
 	return nil
 }
 
-func (u *UploaderService) UploadCommand(cmd *model.Command, count *CommandCount) {
+func (u *UploaderService) UploadCommand(ctx context.Context, cmd *model.Command, count *CommandCount) error {
+	// Do not enqueue an already canceled request even when the queue has room.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-u.closed:
+		return io.ErrClosedPipe
+	default:
+	}
 	if count != nil {
 		count.pending.Add(1)
 	}
 	select {
 	case u.commandChan <- commandUpload{Command: cmd, count: count}:
+		return nil
+	case <-ctx.Done():
+		count.complete(1, 0)
+		return ctx.Err()
 	case <-u.closed:
 		count.complete(1, 0)
+		return io.ErrClosedPipe
 	}
 }
 

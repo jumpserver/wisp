@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,41 @@ import (
 	"github.com/jumpserver/koko/sdk-go/service"
 	"github.com/jumpserver/koko/sdk-go/storage"
 )
+
+func queueCommand(t *testing.T, u *UploaderService, sid string, count *CommandCount) {
+	t.Helper()
+	if err := u.UploadCommand(t.Context(), &model.Command{SessionID: sid}, count); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUploadCommandCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, err := service.NewAuthJMService(service.JMSCoreHost("offline://core"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := NewUploader(client, &model.TerminalConfig{})
+		defer u.Stop()
+		cmd, count := &model.Command{}, &CommandCount{}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := u.UploadCommand(ctx, cmd, count); err != context.Canceled {
+			t.Fatalf("already canceled: %v", err)
+		}
+		// Leave the worker stopped so the next command waits for space.
+		ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		for range 128 {
+			if err := u.UploadCommand(ctx, cmd, count); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := u.UploadCommand(ctx, cmd, count); err != context.DeadlineExceeded || count.pending.Load() != 128 {
+			t.Fatalf("full queue: err=%v, pending=%d", err, count.pending.Load())
+		}
+	})
+}
 
 func TestFinishSessionCommandCount(t *testing.T) {
 	var attempts, rejected atomic.Int32
@@ -106,7 +142,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	}
 	// The first batch fails, then the finish marker retries with the same IDs.
 	for _, sid := range []string{"a", "b", "a", "b", "a"} {
-		u.UploadCommand(&model.Command{SessionID: sid}, beat.CommandCount(sid))
+		queueCommand(t, u, sid, beat.CommandCount(sid))
 	}
 	finish("a", 3.0)
 	beat.RemoveSessionId("a")
@@ -117,7 +153,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	finish("b", 2.0)
 	finish("empty", 0.0)
 	finish("recovered", nil)
-	u.UploadCommand(&model.Command{SessionID: "a"}, beat.CommandCount("a"))
+	queueCommand(t, u, "a", beat.CommandCount("a"))
 	u.flushCommands(t.Context())
 	beat.reportRecent()
 	if beat.needsReport() {
@@ -134,7 +170,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	first := <-reports
 	beat.RemoveSessionId("retry")
 	status.Store(0)
-	u.UploadCommand(&model.Command{SessionID: "retry"}, beat.CommandCount("retry"))
+	queueCommand(t, u, "retry", beat.CommandCount("retry"))
 	u.flushCommands(t.Context())
 	beat.reportRecent()
 	beat.reportRecent()
@@ -145,7 +181,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	sid := modelCommon.UUID()
 	beat.StoreSessionId(&SessionToken{Session: model.Session{ID: sid}})
 	for range 2 {
-		u.UploadCommand(&model.Command{SessionID: sid}, beat.CommandCount(sid))
+		queueCommand(t, u, sid, beat.CommandCount(sid))
 	}
 	u.flushCommands(t.Context())
 	saveCommandCount(beat.checkpoints.path(invalid), 1)
@@ -165,17 +201,17 @@ func TestFinishSessionCommandCount(t *testing.T) {
 		}
 	}
 	u.updateBackendCfg(&model.TerminalConfig{CommandStorage: model.CommandConfig{TypeName: "null"}})
-	u.UploadCommand(&model.Command{SessionID: "null"}, beat.CommandCount("null"))
+	queueCommand(t, u, "null", beat.CommandCount("null"))
 	finish("null", 0.0)
 
 	u.updateBackendCfg(&model.TerminalConfig{})
 	status.Store(http.StatusBadRequest)
 	retry := &CommandCount{}
-	u.UploadCommand(&model.Command{SessionID: "retry-on-stop"}, retry)
+	queueCommand(t, u, "retry-on-stop", retry)
 	u.flushCommands(t.Context())
 	status.Store(0)
 	count := &CommandCount{}
-	u.UploadCommand(&model.Command{SessionID: "tail"}, count)
+	queueCommand(t, u, "tail", count)
 	u.Stop()
 	if retry.stored.Load() != 1 || count.stored.Load() != 1 || count.pending.Load() != 0 {
 		t.Fatal("shutdown lost the retry or the last command")
@@ -235,8 +271,8 @@ func TestFlushRetryBudget(t *testing.T) {
 		u.Start()
 		defer u.Stop()
 		oldest, next := &CommandCount{}, &CommandCount{}
-		u.UploadCommand(&model.Command{SessionID: "first"}, oldest)
-		u.UploadCommand(&model.Command{SessionID: "second"}, next)
+		queueCommand(t, u, "first", oldest)
+		queueCommand(t, u, "second", next)
 		for range 7 {
 			u.flushCommands(t.Context())
 		}
