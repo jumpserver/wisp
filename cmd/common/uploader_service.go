@@ -3,6 +3,7 @@ package common
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,10 +22,11 @@ import (
 func NewUploader(apiClient *service.JMService,
 	cfg *model.TerminalConfig) *UploaderService {
 	uploader := UploaderService{
-		commandChan: make(chan commandUpload, 10),
+		commandChan: make(chan commandUpload, 128),
 		apiClient:   apiClient,
 		receipts:    storage.NewCommandReceiptStorage(apiClient),
 		closed:      make(chan struct{}),
+		expired:     make(chan struct{}),
 	}
 	uploader.updateBackendCfg(cfg)
 	return &uploader
@@ -33,12 +35,14 @@ func NewUploader(apiClient *service.JMService,
 type UploaderService struct {
 	commandChan chan commandUpload
 	closed      chan struct{}
+	expired     chan struct{}
 	apiClient   *service.JMService
 	receipts    *storage.CommandReceiptStorage
 
 	terminalCfg atomic.Value // *model.TerminalConfig
 
-	wg sync.WaitGroup
+	wg       sync.WaitGroup
+	stopOnce sync.Once
 }
 
 type CommandCount struct {
@@ -106,11 +110,20 @@ func (u *UploaderService) GetTerminalSetting() model.TerminalConfig {
 	return *cfg
 }
 
+const commandBatchSize = 5
+
+func canNotifyCommand(command *model.Command) bool {
+	validID := func(id string) bool { return len(id) == 36 && modelCommon.IsUUID(id) }
+	return command.RiskLevel >= model.WarningLevel && command.RiskLevel < model.ReviewAccept &&
+		validID(command.CmdFilterAclId) && validID(command.CmdGroupId) && validID(command.SessionID)
+}
+
 func (u *UploaderService) run() {
 	batch := make([]commandUpload, 0, 10)
 	var notifications []*model.Command
+	var shutdownAlerts []commandNotification
 	appendCommand := func(p commandUpload) {
-		if p.RiskLevel >= model.WarningLevel && p.RiskLevel <= model.ReviewReject {
+		if canNotifyCommand(p.Command) {
 			notifications = append(notifications, p.Command)
 		}
 		batch = append(batch, p)
@@ -119,7 +132,10 @@ func (u *UploaderService) run() {
 	defer ticker.Stop()
 	defer u.wg.Done()
 	failures := 0
+	var retryAt time.Time
+	var batchFlushed bool
 	var flushed chan struct{}
+running:
 	for {
 		if flushed != nil {
 			close(flushed)
@@ -127,22 +143,19 @@ func (u *UploaderService) run() {
 		}
 		select {
 		case <-u.closed:
-			// gRPC has stopped accepting commands. Drain the tail on this worker.
-			for len(u.commandChan) > 0 {
-				if p := <-u.commandChan; p.flushed == nil {
-					appendCommand(p)
-				}
-			}
-			if len(batch) == 0 {
-				return
-			}
+			break running
 		case p := <-u.commandChan:
 			if p.flushed != nil {
 				flushed = p.flushed
+				// Concurrent session closes share one attempt for an unchanged batch.
+				if batchFlushed && time.Now().Before(retryAt) {
+					continue
+				}
 				break
 			}
+			batchFlushed = false
 			appendCommand(p)
-			if len(batch) < 5 {
+			if len(batch) < commandBatchSize {
 				continue
 			}
 		case <-ticker.C:
@@ -150,33 +163,141 @@ func (u *UploaderService) run() {
 		if len(batch) == 0 {
 			continue
 		}
+		if !waitForUpload(retryAt, u.closed) {
+			break
+		}
+		batchFlushed = flushed != nil
 		if len(notifications) > 0 {
-			if err := u.apiClient.NotifyCommand(notifications); err == nil {
-				notifications = notifications[:0]
-			} else {
-				logger.Errorf("Uploader service command notify err: %s", err)
+			alert := u.notifyCommands(notifications)
+			select {
+			case err := <-alert.done:
+				if err == nil {
+					notifications = notifications[:0]
+				}
+			case <-u.closed:
+				// The in-flight request owns this slice until it returns.
+				shutdownAlerts = append(shutdownAlerts, alert)
+				notifications = nil
+				break running
 			}
 		}
 		batch = u.uploadCommands(u.getCommandBackend(), batch)
-		if len(batch) > 0 {
-			failures++
-			// Like KoKo, drop only the oldest unconfirmed execution after six retries.
-			if failures >= 7 {
-				logger.Errorf("Session %s: dropping oldest unconfirmed command after %d failures", batch[0].SessionID, failures)
-				batch[0].count.complete(1, 0)
-				batch = batch[1:]
-			}
-		}
 		if len(batch) == 0 {
 			failures = 0
 			continue
 		}
+		failures++
+		retryAt = commandRetryTime(failures)
+		if failures < 7 {
+			continue
+		}
 		select {
 		case <-u.closed:
-			time.Sleep(100 * time.Millisecond << min(failures-1, 4))
+			break running
 		default:
 		}
+		// Like KoKo, evict the oldest unconfirmed command during normal operation.
+		logger.Errorf("Session %s: dropping oldest unconfirmed command after %d failures", batch[0].SessionID, failures)
+		batch[0].count.complete(1, 0)
+		batch = batch[1:]
+		if len(batch) == 0 {
+			failures = 0
+			retryAt = time.Time{}
+		}
 	}
+
+	// gRPC has stopped accepting commands. Only the shutdown deadline limits retries.
+	for len(u.commandChan) > 0 {
+		if p := <-u.commandChan; p.flushed == nil {
+			appendCommand(p)
+		}
+	}
+	for round := 0; len(batch) > 0 && waitForUpload(retryAt, u.expired); round++ {
+		for _, alert := range shutdownAlerts {
+			alert.retryIfFailed()
+		}
+		batch = u.drainCommands(u.getCommandBackend(), batch, round)
+		if round == 0 && len(notifications) > 0 {
+			shutdownAlerts = append(shutdownAlerts, u.notifyCommands(notifications))
+		}
+		retryAt = commandRetryTime(round + 1)
+	}
+}
+
+type commandNotification struct {
+	done <-chan error
+	send func()
+}
+
+// Reuse command retry rounds without making Stop wait for another request.
+func (n commandNotification) retryIfFailed() {
+	select {
+	case err := <-n.done:
+		if err != nil {
+			go n.send()
+		}
+	default:
+	}
+}
+
+func (u *UploaderService) notifyCommands(commands []*model.Command) commandNotification {
+	done := make(chan error, 1)
+	send := func() {
+		err := u.apiClient.NotifyCommand(commands)
+		if err != nil {
+			logger.Errorf("Uploader service command notify err: %s", err)
+		}
+		done <- err
+	}
+	u.wg.Go(send)
+	return commandNotification{done: done, send: send}
+}
+
+func commandRetryTime(failures int) time.Time {
+	return time.Now().Add(100 * time.Millisecond << min(failures-1, 4))
+}
+
+func waitForUpload(at time.Time, stop <-chan struct{}) bool {
+	if delay := time.Until(at); delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-stop:
+			return false
+		}
+	}
+	select {
+	case <-stop:
+		return false
+	default:
+		return true
+	}
+}
+
+// Halve the batch size each round to isolate rejections across multiple batches.
+func (u *UploaderService) drainCommands(store storage.CommandStorage, batch []commandUpload, round int) []commandUpload {
+	size := max(1, commandBatchSize>>round)
+	failures := 0
+	var next time.Time
+	retry := batch[:0]
+	for len(batch) > 0 && waitForUpload(next, u.expired) {
+		n := min(size, len(batch))
+		if failures > 1 {
+			// Probe with one command while backing off in case Core is unavailable.
+			n = 1
+		}
+		failed := u.uploadCommands(store, batch[:n:n])
+		batch = batch[n:]
+		if len(failed) == 0 {
+			failures = 0
+			continue
+		}
+		retry = append(retry, failed...)
+		failures++
+		if failures > 1 {
+			next = commandRetryTime(failures - 1)
+		}
+	}
+	return retry
 }
 
 // Return only commands safe to retry, in their original order.
@@ -297,14 +418,28 @@ func (u *UploaderService) UploadReplay(sid, replayPath string) error {
 	return nil
 }
 
-func (u *UploaderService) UploadCommand(cmd *model.Command, count *CommandCount) {
+func (u *UploaderService) UploadCommand(ctx context.Context, cmd *model.Command, count *CommandCount) error {
+	// Do not enqueue an already canceled request even when the queue has room.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-u.closed:
+		return io.ErrClosedPipe
+	default:
+	}
 	if count != nil {
 		count.pending.Add(1)
 	}
 	select {
 	case u.commandChan <- commandUpload{Command: cmd, count: count}:
+		return nil
+	case <-ctx.Done():
+		count.complete(1, 0)
+		return ctx.Err()
 	case <-u.closed:
 		count.complete(1, 0)
+		return io.ErrClosedPipe
 	}
 }
 
@@ -349,10 +484,11 @@ func (u *UploaderService) FinishSession(ctx context.Context, sid string, end mod
 	if count.pending.Load() > 0 {
 		u.flushCommands(ctx)
 	}
-	return count.report(u.apiClient, sid, end)
+	_, err := count.report(u.apiClient, sid, end)
+	return err
 }
 
-func (c *CommandCount) report(client *service.JMService, sid string, end modelCommon.UTCTime) error {
+func (c *CommandCount) report(client *service.JMService, sid string, end modelCommon.UTCTime) (stop bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.end.IsZero() {
@@ -360,7 +496,7 @@ func (c *CommandCount) report(client *service.JMService, sid string, end modelCo
 	}
 	amount := c.stored.Load()
 	if c.end.IsZero() || (c.finished && !c.dirty.Load()) {
-		return nil
+		return false, nil
 	}
 	var dateEnd *modelCommon.UTCTime
 	if !c.finished {
@@ -371,15 +507,16 @@ func (c *CommandCount) report(client *service.JMService, sid string, end modelCo
 	c.fileMu.Lock()
 	defer c.fileMu.Unlock()
 	if err != nil {
-		c.dirty.Store(c.stored.Load() != amount || retryCommandReport(resp))
-		return err
+		retry, stop := commandReportFailure(resp)
+		c.dirty.Store(c.stored.Load() != amount || retry)
+		return stop, err
 	}
 	c.finished = true
 	if c.stored.Load() == amount {
 		c.dirty.Store(false)
 		clearCommandCount(c.path)
 	}
-	return nil
+	return false, nil
 }
 
 func (u *UploaderService) UploadRemainReplays(replayDir string) {
@@ -479,13 +616,21 @@ func scanRemainReplays(apiClient *service.JMService, replayDir string) map[strin
 }
 
 func (u *UploaderService) Stop() {
-	select {
-	case <-u.closed:
-	default:
+	u.stopOnce.Do(func() {
 		close(u.closed)
-	}
-	u.wg.Wait()
-	logger.Info("Uploader service stop")
+		done := make(chan struct{})
+		go func() {
+			u.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+			logger.Info("Uploader service stop")
+		case <-time.After(5 * time.Second):
+			close(u.expired)
+			logger.Warn("Uploader shutdown timed out")
+		}
+	})
 }
 
 func HaveFile(src string) bool {

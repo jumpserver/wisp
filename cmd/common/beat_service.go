@@ -138,7 +138,7 @@ func (b *BeatService) needsReport() bool {
 }
 
 // Share a request budget between late writes, failed closes and recovery.
-func (b *BeatService) reportRecent() (unavailable bool) {
+func (b *BeatService) reportRecent() (backoff bool) {
 	b.Lock()
 	recent := b.recent
 	b.Unlock()
@@ -151,11 +151,12 @@ func (b *BeatService) reportRecent() (unavailable bool) {
 		entry := recent[b.reportFrom]
 		b.reportFrom = (b.reportFrom + 1) % len(recent)
 		if entry.commands != nil && entry.commands.dirty.Load() {
-			if err := entry.commands.report(b.apiClient, entry.sid, common.UTCTime{}); err != nil {
+			if stop, err := entry.commands.report(b.apiClient, entry.sid, common.UTCTime{}); err != nil {
 				logger.Errorf("Retry session %s command total failed: %s", entry.sid, err)
-				if entry.commands.dirty.Load() {
+				if stop {
 					return true
 				}
+				backoff = backoff || entry.commands.dirty.Load()
 			}
 			budget--
 			if budget == reserved {
@@ -163,7 +164,8 @@ func (b *BeatService) reportRecent() (unavailable bool) {
 			}
 		}
 	}
-	return budget > 0 && b.checkpoints.recover(b.apiClient, budget)
+	diskBackoff := budget > 0 && b.checkpoints.recover(b.apiClient, budget)
+	return backoff || diskBackoff
 }
 
 func (b *BeatService) receiveWsTask(ws *websocket.Conn, done chan struct{}) {

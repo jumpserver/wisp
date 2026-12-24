@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	modelCommon "github.com/jumpserver/koko/sdk-go/common"
 	"github.com/jumpserver/koko/sdk-go/model"
@@ -16,10 +19,50 @@ import (
 	"github.com/jumpserver/koko/sdk-go/storage"
 )
 
+func queueCommand(t *testing.T, u *UploaderService, sid string, count *CommandCount) {
+	t.Helper()
+	if err := u.UploadCommand(t.Context(), &model.Command{SessionID: sid}, count); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUploadCommandCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, err := service.NewAuthJMService(service.JMSCoreHost("offline://core"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := NewUploader(client, &model.TerminalConfig{})
+		defer u.Stop()
+		cmd, count := &model.Command{}, &CommandCount{}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := u.UploadCommand(ctx, cmd, count); err != context.Canceled {
+			t.Fatalf("already canceled: %v", err)
+		}
+		// Leave the worker stopped so the next command waits for space.
+		ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		for range 128 {
+			if err := u.UploadCommand(ctx, cmd, count); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := u.UploadCommand(ctx, cmd, count); err != context.DeadlineExceeded || count.pending.Load() != 128 {
+			t.Fatalf("full queue: err=%v, pending=%d", err, count.pending.Load())
+		}
+	})
+}
+
 func TestFinishSessionCommandCount(t *testing.T) {
 	var attempts, rejected atomic.Int32
 	var status atomic.Int32
 	var firstIDs atomic.Value
+	tail := &CommandCount{}
+	alert := &model.Command{SessionID: modelCommon.UUID(), RiskLevel: model.WarningLevel,
+		CmdFilterAclId: modelCommon.UUID(), CmdGroupId: modelCommon.UUID()}
+	var alertAttempts atomic.Int32
+	retried, release := make(chan struct{}), make(chan struct{})
 	reports := make(chan map[string]any, 20)
 	invalid := modelCommon.UUID()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -29,8 +72,30 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		if r.URL.Path == service.NotificationCommandURL {
+			var alerts []model.Command
+			if json.NewDecoder(r.Body).Decode(&alerts) != nil || len(alerts) != 1 || alerts[0].CmdGroupId != alert.CmdGroupId {
+				t.Error("expected only the matched ACL warning")
+			}
+			switch alertAttempts.Add(1) {
+			case 1:
+				if status.Load() != 0 {
+					t.Error("notification preceded the shutdown upload")
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 2:
+				close(retried)
+				<-release // A slow retry must not extend Stop.
+			default:
+				t.Error("duplicate notification")
+			}
+			return
+		}
 		if r.Method == http.MethodPost {
 			if code := status.Load(); code != 0 {
+				if code == http.StatusBadGateway {
+					status.Store(0) // Fail the first shutdown upload only.
+				}
 				w.WriteHeader(int(code))
 				return
 			}
@@ -41,6 +106,10 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			}
 			var ids []string
 			for _, event := range events {
+				if event.SessionID == "reject" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
 				if !modelCommon.IsUUID(event.ID) || slices.Contains(ids, event.ID) {
 					t.Error("expected unique execution IDs")
 				}
@@ -69,6 +138,9 @@ func TestFinishSessionCommandCount(t *testing.T) {
 		}
 		reports <- body
 		if code := status.Load(); code != 0 {
+			if code == http.StatusNoContent {
+				status.Store(0) // Only one session misses its acknowledgement.
+			}
 			w.WriteHeader(int(code))
 			return
 		}
@@ -78,6 +150,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 		})
 	}))
 	defer server.Close()
+	defer close(release)
 	client, err := service.NewAuthJMService(service.JMSCoreHost(server.URL))
 	if err != nil {
 		t.Fatal(err)
@@ -99,9 +172,9 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			t.Fatalf("session %s: %v", sid, report)
 		}
 	}
-	// The first batch fails, then the finish marker retries it immediately.
+	// The first batch fails, then the finish marker retries with the same IDs.
 	for _, sid := range []string{"a", "b", "a", "b", "a"} {
-		u.UploadCommand(&model.Command{SessionID: sid}, beat.CommandCount(sid))
+		queueCommand(t, u, sid, beat.CommandCount(sid))
 	}
 	finish("a", 3.0)
 	beat.RemoveSessionId("a")
@@ -112,7 +185,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	finish("b", 2.0)
 	finish("empty", 0.0)
 	finish("recovered", nil)
-	u.UploadCommand(&model.Command{SessionID: "a"}, beat.CommandCount("a"))
+	queueCommand(t, u, "a", beat.CommandCount("a"))
 	u.flushCommands(t.Context())
 	beat.reportRecent()
 	if beat.needsReport() {
@@ -129,7 +202,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	first := <-reports
 	beat.RemoveSessionId("retry")
 	status.Store(0)
-	u.UploadCommand(&model.Command{SessionID: "retry"}, beat.CommandCount("retry"))
+	queueCommand(t, u, "retry", beat.CommandCount("retry"))
 	u.flushCommands(t.Context())
 	beat.reportRecent()
 	beat.reportRecent()
@@ -140,7 +213,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	sid := modelCommon.UUID()
 	beat.StoreSessionId(&SessionToken{Session: model.Session{ID: sid}})
 	for range 2 {
-		u.UploadCommand(&model.Command{SessionID: sid}, beat.CommandCount(sid))
+		queueCommand(t, u, sid, beat.CommandCount(sid))
 	}
 	u.flushCommands(t.Context())
 	saveCommandCount(beat.checkpoints.path(invalid), 1)
@@ -160,30 +233,56 @@ func TestFinishSessionCommandCount(t *testing.T) {
 		}
 	}
 	u.updateBackendCfg(&model.TerminalConfig{CommandStorage: model.CommandConfig{TypeName: "null"}})
-	u.UploadCommand(&model.Command{SessionID: "null"}, beat.CommandCount("null"))
+	queueCommand(t, u, "null", beat.CommandCount("null"))
 	finish("null", 0.0)
 
 	u.updateBackendCfg(&model.TerminalConfig{})
-	// A persistent rejection must only evict the oldest unconfirmed command.
 	status.Store(http.StatusBadRequest)
-	oldest, next := &CommandCount{}, &CommandCount{}
-	u.UploadCommand(&model.Command{SessionID: "oldest"}, oldest)
-	u.UploadCommand(&model.Command{SessionID: "next"}, next)
-	for range 7 {
-		u.flushCommands(t.Context())
-	}
-	status.Store(0)
+	retry := &CommandCount{}
+	queueCommand(t, u, "retry-on-stop", retry)
 	u.flushCommands(t.Context())
-	if oldest.pending.Load() != 0 || oldest.stored.Load() != 0 || next.stored.Load() != 1 {
-		t.Fatal("rejected batch did not preserve the next command")
+	status.Store(http.StatusBadGateway)
+	local := &model.Command{SessionID: alert.SessionID, RiskLevel: model.RejectLevel}
+	for _, cmd := range []*model.Command{local, alert} {
+		if err := u.UploadCommand(t.Context(), cmd, tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u.Stop()
+	if retry.stored.Load() != 1 || tail.stored.Load() != 2 || tail.pending.Load() != 0 {
+		t.Fatal("filtering alerts lost an audit record")
+	}
+	select {
+	case <-retried:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not retry the failed notification")
+	}
+	select {
+	case <-u.expired:
+		t.Fatal("shutdown waited for the notification retry")
+	default:
 	}
 
-	count := &CommandCount{}
-	u.UploadCommand(&model.Command{SessionID: "tail"}, count)
-	u.Stop()
-	if count.stored.Load() != 1 || count.pending.Load() != 0 {
-		t.Fatal("shutdown lost the last command")
-	}
+	t.Run("shutdown isolates rejected commands across batches", func(t *testing.T) {
+		batch := make([]commandUpload, 2*commandBatchSize+1)
+		count := &CommandCount{}
+		count.pending.Store(int64(len(batch)))
+		for i := range batch {
+			batch[i] = commandUpload{Command: &model.Command{SessionID: "tail"}, count: count}
+		}
+		batch[0].SessionID, batch[commandBatchSize].SessionID = "reject", "reject"
+		store := u.getCommandBackend()
+		pending := u.drainCommands(store, batch, 0)
+		if len(pending) != 2*commandBatchSize || count.stored.Load() != 1 {
+			t.Fatal("a failed first batch blocked later batches")
+		}
+		id := pending[0].id
+		pending = u.drainCommands(store, pending, 1)
+		pending = u.drainCommands(store, pending, 2)
+		if len(pending) != 2 || pending[0].id != id || count.pending.Load() != 2 || count.stored.Load() != int64(len(batch)-2) {
+			t.Fatal("shutdown retry lost or double-counted commands")
+		}
+	})
 
 	t.Run("heartbeat retry budget", func(t *testing.T) {
 		b := NewBeatService(client, t.TempDir())
@@ -199,7 +298,7 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			case i < 6:
 				c.pending.Add(1)
 				late = append(late, c)
-			case i < 16:
+			case i < 15:
 				c.dirty.Store(true)
 			}
 		}
@@ -211,9 +310,9 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			t.Fatal("expected retries to stop on a Core outage")
 		}
 		<-reports
-		status.Store(0)
-		if b.reportRecent() || len(reports) != 10 {
-			t.Fatalf("unexpected heartbeat retry count: %d", len(reports))
+		status.Store(http.StatusNoContent)
+		if !b.reportRecent() || len(reports) != 10 {
+			t.Fatal("unconfirmed reports should back off without blocking disk recovery")
 		}
 		recovered := 0
 		for range 10 {
@@ -222,8 +321,40 @@ func TestFinishSessionCommandCount(t *testing.T) {
 			}
 		}
 		b.reportRecent()
-		if recovered == 0 || len(reports) != 6 || b.needsReport() {
+		if recovered != 5 || len(reports) != 6 || b.needsReport() {
 			t.Fatal("pending files and recent sessions must both make progress")
+		}
+	})
+}
+
+func TestFlushRetryBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A non-HTTP scheme fails immediately without real network I/O.
+		client, err := service.NewAuthJMService(service.JMSCoreHost("offline://core"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := NewUploader(client, &model.TerminalConfig{})
+		u.Start()
+		defer u.Stop()
+		oldest, next := &CommandCount{}, &CommandCount{}
+		queueCommand(t, u, "first", oldest)
+		queueCommand(t, u, "second", next)
+		for range 7 {
+			u.flushCommands(t.Context())
+		}
+		if oldest.pending.Load() != 1 {
+			t.Fatal("repeated closes consumed the upload retry budget")
+		}
+		// The initial flush plus six periodic retries evicts only the oldest.
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if oldest.pending.Load() != 0 || oldest.stored.Load() != 0 || next.pending.Load() != 1 {
+			t.Fatal("expected only the oldest unconfirmed command to be dropped")
+		}
+		u.Stop()
+		if next.pending.Load() != 1 {
+			t.Fatal("shutdown inherited the previous failure count and evicted another command")
 		}
 	})
 }
