@@ -7,9 +7,9 @@ import (
 	"net"
 	"strconv"
 
-	modelCommon "github.com/jumpserver-dev/sdk-go/common"
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
+	modelCommon "github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 	"github.com/jumpserver/wisp/cmd/common"
 	"github.com/jumpserver/wisp/pkg/forward"
 	"github.com/jumpserver/wisp/pkg/logger"
@@ -130,14 +130,15 @@ func (j *JMServer) FinishSession(ctx context.Context, req *pb.SessionFinishReque
 	var (
 		status pb.Status
 	)
-	_, err := j.apiClient.SessionFinished(req.Id, ConvertUTCTime(req.DateEnd))
+	// The database connection is gone even if Core misses the final PATCH.
+	defer j.beat.RemoveSessionId(req.Id)
+	err := j.uploader.FinishSession(ctx, req.Id, ConvertUTCTime(req.DateEnd), j.beat.CommandCount(req.Id))
 	if err != nil {
 		logger.Errorf("Finish Session failed: %s", err.Error())
 		status.Err = err.Error()
 		return &pb.SessionFinishResp{Status: &status}, nil
 	}
 	status.Ok = true
-	j.beat.RemoveSessionId(req.Id)
 	logger.Debugf("Finish Session %s", req.Id)
 	return &pb.SessionFinishResp{Status: &status}, nil
 }
@@ -159,7 +160,7 @@ func (j *JMServer) UploadCommand(ctx context.Context, req *pb.CommandRequest) (*
 		status pb.Status
 	)
 	cmd := ConvertToCommand(req)
-	j.uploader.UploadCommand(&cmd)
+	j.uploader.UploadCommand(&cmd, j.beat.CommandCount(cmd.SessionID))
 	status.Ok = true
 	logger.Debugf("Upload command session %s %s", req.Sid, req.Asset)
 	return &pb.CommandResponse{Status: &status}, nil

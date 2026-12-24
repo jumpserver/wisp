@@ -3,7 +3,7 @@ package impl
 import (
 	"context"
 
-	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/service"
 	pb "github.com/jumpserver/wisp/protobuf-go/protobuf"
 )
 

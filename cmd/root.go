@@ -49,10 +49,10 @@ var rootCmd = &cobra.Command{
 		}
 		uploader := common.NewUploader(apiClient, &cfg)
 		{
-			go uploader.Start()
+			uploader.Start()
 			defer uploader.Stop()
 		}
-		beat := common.NewBeatService(apiClient)
+		beat := common.NewBeatService(apiClient, conf.DataFolderPath)
 		{
 			go beat.KeepHeartBeat()
 			go beat.KeepCheckTokens()

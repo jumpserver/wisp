@@ -5,8 +5,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 	"github.com/jumpserver/wisp/pkg/config"
 	"github.com/jumpserver/wisp/pkg/logger"
 )
