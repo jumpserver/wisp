@@ -24,7 +24,6 @@ func NewJMServer(apiClient *service.JMService, uploader *common.UploaderService,
 		beat:            beat,
 		forwardStore:    common.NewForwardCache(),
 		tokenTickets:    common.NewTokenTicketCache(),
-		ticketSlots:     make(chan struct{}, 64),
 		forwardBindHost: forwardBindHost,
 	}
 }
@@ -36,7 +35,6 @@ type JMServer struct {
 	beat            *common.BeatService
 	forwardStore    *common.ForwardCache
 	tokenTickets    *common.TokenTicketCache
-	ticketSlots     chan struct{}
 	forwardBindHost string
 }
 
@@ -120,7 +118,7 @@ func (j *JMServer) CreateSession(ctx context.Context, req *pb.SessionCreateReque
 		TokenId: req.Data.TokenId,
 	})
 	if ticketID, ok := j.tokenTickets.Take(req.Data.TokenId); ok {
-		j.linkSessionTicket(apiResp.ID, ticketID)
+		go j.linkSessionTicket(apiResp.ID, ticketID)
 	}
 	logger.Debugf("Create session %s", apiResp.ID)
 	return &pb.SessionCreateResponse{
@@ -129,21 +127,11 @@ func (j *JMServer) CreateSession(ctx context.Context, req *pb.SessionCreateReque
 	}, nil
 }
 
-// Ticket association is best effort. Slow Core requests must not stall new sessions.
 func (j *JMServer) linkSessionTicket(sessionID, ticketID string) {
-	select {
-	case j.ticketSlots <- struct{}{}:
-	default:
-		logger.Warnf("Skip linking session %s to ticket %s: too many pending requests", sessionID, ticketID)
-		return
+	logger.Infof("Create session %s ticket %s relation", sessionID, ticketID)
+	if err := j.apiClient.CreateSessionTicketRelation(sessionID, ticketID); err != nil {
+		logger.Errorf("Link session %s to ticket %s failed: %s", sessionID, ticketID, err)
 	}
-	go func() {
-		defer func() { <-j.ticketSlots }()
-		logger.Infof("Create session %s ticket %s relation", sessionID, ticketID)
-		if err := j.apiClient.CreateSessionTicketRelation(sessionID, ticketID); err != nil {
-			logger.Errorf("Link session %s to ticket %s failed: %s", sessionID, ticketID, err)
-		}
-	}()
 }
 
 func (j *JMServer) FinishSession(ctx context.Context, req *pb.SessionFinishRequest) (*pb.SessionFinishResp, error) {
