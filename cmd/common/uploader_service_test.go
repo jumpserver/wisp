@@ -58,6 +58,8 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	var attempts, rejected atomic.Int32
 	var status atomic.Int32
 	var firstIDs atomic.Value
+	tail := &CommandCount{}
+	var notified atomic.Bool
 	reports := make(chan map[string]any, 20)
 	invalid := modelCommon.UUID()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -65,6 +67,12 @@ func TestFinishSessionCommandCount(t *testing.T) {
 		if strings.HasSuffix(r.URL.Path, "/"+invalid+"/") {
 			rejected.Add(1)
 			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.URL.Path == service.NotificationCommandURL {
+			if tail.stored.Load() != 1 || notified.Swap(true) {
+				t.Error("expected one notification after the shutdown upload")
+			}
 			return
 		}
 		if r.Method == http.MethodPost {
@@ -214,29 +222,31 @@ func TestFinishSessionCommandCount(t *testing.T) {
 	queueCommand(t, u, "retry-on-stop", retry)
 	u.flushCommands(t.Context())
 	status.Store(0)
-	count := &CommandCount{}
-	queueCommand(t, u, "tail", count)
+	if err := u.UploadCommand(t.Context(), &model.Command{SessionID: "tail", RiskLevel: model.WarningLevel}, tail); err != nil {
+		t.Fatal(err)
+	}
 	u.Stop()
-	if retry.stored.Load() != 1 || count.stored.Load() != 1 || count.pending.Load() != 0 {
-		t.Fatal("shutdown lost the retry or the last command")
+	if retry.stored.Load() != 1 || !notified.Load() || tail.pending.Load() != 0 {
+		t.Fatal("shutdown lost the retry, last command or alert")
 	}
 
-	t.Run("shutdown isolates a rejected command", func(t *testing.T) {
+	t.Run("shutdown isolates rejected commands across batches", func(t *testing.T) {
 		batch := make([]commandUpload, 2*commandBatchSize+1)
 		count := &CommandCount{}
 		count.pending.Store(int64(len(batch)))
 		for i := range batch {
 			batch[i] = commandUpload{Command: &model.Command{SessionID: "tail"}, count: count}
 		}
-		batch[0].SessionID = "reject"
+		batch[0].SessionID, batch[commandBatchSize].SessionID = "reject", "reject"
 		store := u.getCommandBackend()
-		pending := u.drainCommands(store, batch, false)
-		if len(pending) != commandBatchSize || count.stored.Load() != int64(len(batch)-commandBatchSize) {
+		pending := u.drainCommands(store, batch, 0)
+		if len(pending) != 2*commandBatchSize || count.stored.Load() != 1 {
 			t.Fatal("a failed first batch blocked later batches")
 		}
 		id := pending[0].id
-		pending = u.drainCommands(store, pending, true)
-		if len(pending) != 1 || pending[0].id != id || count.pending.Load() != 1 || count.stored.Load() != int64(len(batch)-1) {
+		pending = u.drainCommands(store, pending, 1)
+		pending = u.drainCommands(store, pending, 2)
+		if len(pending) != 2 || pending[0].id != id || count.pending.Load() != 2 || count.stored.Load() != int64(len(batch)-2) {
 			t.Fatal("shutdown retry lost or double-counted commands")
 		}
 	})
@@ -308,6 +318,10 @@ func TestFlushRetryBudget(t *testing.T) {
 		synctest.Wait()
 		if oldest.pending.Load() != 0 || oldest.stored.Load() != 0 || next.pending.Load() != 1 {
 			t.Fatal("expected only the oldest unconfirmed command to be dropped")
+		}
+		u.Stop()
+		if next.pending.Load() != 1 {
+			t.Fatal("shutdown inherited the previous failure count and evicted another command")
 		}
 	})
 }
