@@ -1,8 +1,8 @@
 package impl
 
 import (
-	"github.com/jumpserver-dev/sdk-go/common"
-	"github.com/jumpserver-dev/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
 	pb "github.com/jumpserver/wisp/protobuf-go/protobuf"
 )
 

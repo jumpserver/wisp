@@ -4,28 +4,31 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 
-	"github.com/jumpserver-dev/sdk-go/common"
-	"github.com/jumpserver-dev/sdk-go/model"
-	"github.com/jumpserver-dev/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
 	"github.com/jumpserver/wisp/pkg/logger"
 )
 
-func NewBeatService(apiClient *service.JMService) *BeatService {
+func NewBeatService(apiClient *service.JMService, dataDir string) *BeatService {
 	return &BeatService{
-		sessMap:   make(map[string]*SessionToken),
-		apiClient: apiClient,
-		taskChans: make(map[string]*TaskChanContext),
+		sessMap:     make(map[string]*SessionToken),
+		apiClient:   apiClient,
+		checkpoints: newCommandCheckpoints(dataDir),
+		taskChans:   make(map[string]*TaskChanContext),
 	}
 }
 
 type SessionToken struct {
 	model.Session
-	TokenId string
-	invalid bool
+	TokenId  string
+	invalid  bool
+	commands *CommandCount
 }
 
 type TaskChanContext struct {
@@ -36,6 +39,18 @@ type TaskChanContext struct {
 
 type BeatService struct {
 	sessMap map[string]*SessionToken
+	// A command RPC can arrive after Magnus times out waiting for uploads.
+	// Retain only recent totals, without keeping sessions or tokens alive.
+	recent [512]struct {
+		sid      string
+		commands *CommandCount
+	}
+	nextRecent  int
+	reporting   atomic.Bool
+	reportFrom  int
+	nextReport  time.Time
+	backoff     time.Duration
+	checkpoints *commandCheckpoints
 
 	apiClient *service.JMService
 
@@ -57,7 +72,7 @@ func (b *BeatService) KeepHeartBeat() {
 	go b.receiveWsTask(ws, done)
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	if err1 := ws.WriteJSON(b.GetStatusData()); err1 != nil {
+	if err1 := b.sendStatus(ws); err1 != nil {
 		logger.Errorf("Ws client send heartbeat data failed: %s", err1)
 	}
 	for {
@@ -68,13 +83,87 @@ func (b *BeatService) KeepHeartBeat() {
 			go b.KeepHeartBeat()
 			return
 		case <-ticker.C:
-			if err1 := ws.WriteJSON(b.GetStatusData()); err1 != nil {
+			if err1 := b.sendStatus(ws); err1 != nil {
 				logger.Errorf("Ws client write stat data failed: %s", err1)
 				continue
 			}
 			logger.Debug("Ws client send heartbeat success")
 		}
 	}
+}
+
+func (b *BeatService) sendStatus(ws *websocket.Conn) error {
+	if err := ws.WriteJSON(b.GetStatusData()); err != nil {
+		return err
+	}
+	b.retryReports()
+	return nil
+}
+
+// Reconnects share the same retry window as periodic heartbeats.
+func (b *BeatService) retryReports() {
+	if !b.needsReport() || !b.reporting.CompareAndSwap(false, true) {
+		return
+	}
+	now := time.Now()
+	if now.Before(b.nextReport) {
+		b.reporting.Store(false)
+		return
+	}
+	go func() {
+		defer b.reporting.Store(false)
+		const interval = 30 * time.Second
+		if b.reportRecent() {
+			b.backoff = min(5*time.Minute, max(interval, b.backoff*2))
+			b.nextReport = time.Now().Add(b.backoff)
+		} else {
+			b.backoff = 0
+			b.nextReport = now.Add(interval)
+		}
+	}()
+}
+
+func (b *BeatService) needsReport() bool {
+	if b.checkpoints != nil && b.checkpoints.pending.Load() {
+		return true
+	}
+	b.Lock()
+	defer b.Unlock()
+	for _, entry := range b.recent {
+		if entry.commands != nil && entry.commands.dirty.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// Share a request budget between late writes, failed closes and recovery.
+func (b *BeatService) reportRecent() (unavailable bool) {
+	b.Lock()
+	recent := b.recent
+	b.Unlock()
+	const limit = 10
+	budget, reserved := limit, 0
+	if b.checkpoints != nil && b.checkpoints.pending.Load() {
+		reserved = limit / 2
+	}
+	for range recent {
+		entry := recent[b.reportFrom]
+		b.reportFrom = (b.reportFrom + 1) % len(recent)
+		if entry.commands != nil && entry.commands.dirty.Load() {
+			if err := entry.commands.report(b.apiClient, entry.sid, common.UTCTime{}); err != nil {
+				logger.Errorf("Retry session %s command total failed: %s", entry.sid, err)
+				if entry.commands.dirty.Load() {
+					return true
+				}
+			}
+			budget--
+			if budget == reserved {
+				break
+			}
+		}
+	}
+	return budget > 0 && b.checkpoints.recover(b.apiClient, budget)
 }
 
 func (b *BeatService) receiveWsTask(ws *websocket.Conn, done chan struct{}) {
@@ -108,9 +197,10 @@ func (b *BeatService) receiveWsTask(ws *websocket.Conn, done chan struct{}) {
 }
 
 func (b *BeatService) GetStatusData() interface{} {
-	sessions := b.getSessionIds()
+	sessions, amounts := b.sessionStats()
 	payload := model.HeartbeatData{
 		SessionOnlineIds: sessions,
+		CommandAmounts:   amounts,
 		CpuUsed:          common.CpuLoad1Usage(),
 		MemoryUsed:       common.MemoryUsagePercent(),
 		DiskUsed:         common.DiskUsagePercent(),
@@ -122,20 +212,37 @@ func (b *BeatService) GetStatusData() interface{} {
 	}
 }
 
-func (b *BeatService) getSessionIds() []string {
+func (b *BeatService) sessionStats() ([]string, map[string]int64) {
 	b.Lock()
 	defer b.Unlock()
 	sids := make([]string, 0, len(b.sessMap))
-	for sid := range b.sessMap {
+	amounts := make(map[string]int64, len(b.sessMap))
+	for sid, sess := range b.sessMap {
 		sids = append(sids, sid)
+		amounts[sid] = sess.commands.stored.Load()
 	}
-	return sids
+	return sids, amounts
 }
 
 func (b *BeatService) StoreSessionId(sess *SessionToken) {
 	b.Lock()
 	defer b.Unlock()
+	sess.commands = &CommandCount{path: b.checkpoints.path(sess.ID)}
 	b.sessMap[sess.ID] = sess
+}
+
+func (b *BeatService) CommandCount(sid string) *CommandCount {
+	b.Lock()
+	defer b.Unlock()
+	if sess := b.sessMap[sid]; sess != nil {
+		return sess.commands
+	}
+	for i := range b.recent {
+		if b.recent[i].sid == sid {
+			return b.recent[i].commands
+		}
+	}
+	return nil
 }
 
 func (b *BeatService) GetSessions() []*SessionToken {
@@ -160,8 +267,21 @@ func (b *BeatService) GetSession(id string) (SessionToken, bool) {
 
 func (b *BeatService) RemoveSessionId(sid string) {
 	b.Lock()
-	defer b.Unlock()
+	var evicted *CommandCount
+	if sess := b.sessMap[sid]; sess != nil {
+		entry := &b.recent[b.nextRecent]
+		evicted = entry.commands
+		entry.sid, entry.commands = sid, sess.commands
+		b.nextRecent = (b.nextRecent + 1) % len(b.recent)
+	}
 	delete(b.sessMap, sid)
+	b.Unlock()
+	if evicted != nil {
+		evicted.fileMu.Lock()
+		evicted.overflow = b.checkpoints
+		evicted.stageOverflow()
+		evicted.fileMu.Unlock()
+	}
 }
 
 func (b *BeatService) GetTerminalTaskChan(ctx context.Context) <-chan *model.TerminalTask {

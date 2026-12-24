@@ -1,4 +1,4 @@
-FROM golang:1.24-bullseye AS stage-build
+FROM golang:1.26-bookworm AS stage-build
 ARG TARGETARCH
 ENV CGO_ENABLED=0
 ENV GO111MODULE=on

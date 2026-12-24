@@ -1,0 +1,260 @@
+package common
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	modelCommon "github.com/jumpserver/koko/sdk-go/common"
+	"github.com/jumpserver/koko/sdk-go/model"
+	"github.com/jumpserver/koko/sdk-go/service"
+	"github.com/jumpserver/koko/sdk-go/storage"
+)
+
+func TestFinishSessionCommandCount(t *testing.T) {
+	var attempts, rejected atomic.Int32
+	var status atomic.Int32
+	var firstIDs atomic.Value
+	reports := make(chan map[string]any, 20)
+	invalid := modelCommon.UUID()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/"+invalid+"/") {
+			rejected.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.Method == http.MethodPost {
+			if code := status.Load(); code != 0 {
+				w.WriteHeader(int(code))
+				return
+			}
+			var events []storage.CommandEvent
+			if r.Header.Get("X-JMS-Audit-Protocol") != "1" || json.NewDecoder(r.Body).Decode(&events) != nil || len(events) == 0 {
+				t.Error("invalid audit upload")
+				return
+			}
+			var ids []string
+			for _, event := range events {
+				if !modelCommon.IsUUID(event.ID) || slices.Contains(ids, event.ID) {
+					t.Error("expected unique execution IDs")
+				}
+				ids = append(ids, event.ID)
+			}
+			switch attempts.Add(1) {
+			case 1:
+				firstIDs.Store(ids)
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			case 2:
+				if !slices.Equal(ids, firstIDs.Load().([]string)) {
+					t.Error("execution IDs changed on retry")
+				}
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"audit_protocol": 1, "routing": "component", "event_ids": ids,
+				"disposition": "stored", "storage": map[string]string{"type": "server"},
+			})
+			return
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		reports <- body
+		if code := status.Load(); code != 0 {
+			w.WriteHeader(int(code))
+			return
+		}
+		n, _ := body["command_amount"].(float64)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": path.Base(r.URL.Path), "is_finished": true, "has_command": n > 0,
+		})
+	}))
+	defer server.Close()
+	client, err := service.NewAuthJMService(service.JMSCoreHost(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := NewUploader(client, &model.TerminalConfig{})
+	u.Start()
+	defer u.Stop()
+	dir := t.TempDir()
+	beat := NewBeatService(client, dir)
+	for _, sid := range []string{"a", "b", "empty", "null"} {
+		beat.StoreSessionId(&SessionToken{Session: model.Session{ID: sid}})
+	}
+	finish := func(sid string, expected any) {
+		t.Helper()
+		if err := u.FinishSession(t.Context(), sid, modelCommon.NewNowUTCTime(), beat.CommandCount(sid)); err != nil {
+			t.Fatal(err)
+		}
+		if report := <-reports; report["command_amount"] != expected || report["is_finished"] != true {
+			t.Fatalf("session %s: %v", sid, report)
+		}
+	}
+	// The first batch fails, then the finish marker retries it immediately.
+	for _, sid := range []string{"a", "b", "a", "b", "a"} {
+		u.UploadCommand(&model.Command{SessionID: sid}, beat.CommandCount(sid))
+	}
+	finish("a", 3.0)
+	beat.RemoveSessionId("a")
+	amounts := beat.GetStatusData().(map[string]any)["payload"].(model.HeartbeatData).CommandAmounts
+	if zero, ok := amounts["empty"]; !ok || zero != 0 || amounts["b"] != 2 || len(amounts) != 3 {
+		t.Fatalf("unexpected heartbeat totals: %v", amounts)
+	}
+	finish("b", 2.0)
+	finish("empty", 0.0)
+	finish("recovered", nil)
+	u.UploadCommand(&model.Command{SessionID: "a"}, beat.CommandCount("a"))
+	u.flushCommands(t.Context())
+	beat.reportRecent()
+	if beat.needsReport() {
+		t.Fatal("acknowledged counts should not start another retry")
+	}
+	if report := <-reports; report["command_amount"] != 4.0 || report["is_finished"] != nil {
+		t.Fatalf("late report: %v", report)
+	}
+	beat.StoreSessionId(&SessionToken{Session: model.Session{ID: "retry"}})
+	status.Store(http.StatusServiceUnavailable)
+	if err := u.FinishSession(t.Context(), "retry", modelCommon.ParseUnixTime(123), beat.CommandCount("retry")); err == nil {
+		t.Fatal("expected failed close")
+	}
+	first := <-reports
+	beat.RemoveSessionId("retry")
+	status.Store(0)
+	u.UploadCommand(&model.Command{SessionID: "retry"}, beat.CommandCount("retry"))
+	u.flushCommands(t.Context())
+	beat.reportRecent()
+	beat.reportRecent()
+	if retry := <-reports; retry["command_amount"] != 1.0 || retry["date_end"] != first["date_end"] || retry["is_finished"] != true || len(reports) != 0 {
+		t.Fatalf("unexpected close retry: %v", retry)
+	}
+	// Restart after storage succeeded, before the next heartbeat or close.
+	sid := modelCommon.UUID()
+	beat.StoreSessionId(&SessionToken{Session: model.Session{ID: sid}})
+	for range 2 {
+		u.UploadCommand(&model.Command{SessionID: sid}, beat.CommandCount(sid))
+	}
+	u.flushCommands(t.Context())
+	saveCommandCount(beat.checkpoints.path(invalid), 1)
+	restarted := NewBeatService(client, dir)
+	saveCommandCount(restarted.checkpoints.path(modelCommon.UUID()), 4)
+	status.Store(http.StatusNoContent)
+	restarted.reportRecent()
+	status.Store(0)
+	restarted.reportRecent()
+	restarted.reportRecent()
+	if len(reports) != 2 || rejected.Load() != 1 {
+		t.Fatalf("expected only temporary errors to retry, reports=%d rejected=%d", len(reports), rejected.Load())
+	}
+	for range 2 {
+		if report := <-reports; report["command_amount"] != 2.0 || len(report) != 1 {
+			t.Fatalf("unexpected recovered total: %v", report)
+		}
+	}
+	u.updateBackendCfg(&model.TerminalConfig{CommandStorage: model.CommandConfig{TypeName: "null"}})
+	u.UploadCommand(&model.Command{SessionID: "null"}, beat.CommandCount("null"))
+	finish("null", 0.0)
+
+	u.updateBackendCfg(&model.TerminalConfig{})
+	// A persistent rejection must only evict the oldest unconfirmed command.
+	status.Store(http.StatusBadRequest)
+	oldest, next := &CommandCount{}, &CommandCount{}
+	u.UploadCommand(&model.Command{SessionID: "oldest"}, oldest)
+	u.UploadCommand(&model.Command{SessionID: "next"}, next)
+	for range 7 {
+		u.flushCommands(t.Context())
+	}
+	status.Store(0)
+	u.flushCommands(t.Context())
+	if oldest.pending.Load() != 0 || oldest.stored.Load() != 0 || next.stored.Load() != 1 {
+		t.Fatal("rejected batch did not preserve the next command")
+	}
+
+	count := &CommandCount{}
+	u.UploadCommand(&model.Command{SessionID: "tail"}, count)
+	u.Stop()
+	if count.stored.Load() != 1 || count.pending.Load() != 0 {
+		t.Fatal("shutdown lost the last command")
+	}
+
+	t.Run("heartbeat retry budget", func(t *testing.T) {
+		b := NewBeatService(client, t.TempDir())
+		// Six uploads finish after their sessions have been evicted.
+		var late []*CommandCount
+		for i := range len(b.recent) + 6 {
+			id := modelCommon.UUID()
+			b.StoreSessionId(&SessionToken{Session: model.Session{ID: id}})
+			c := b.CommandCount(id)
+			c.end = modelCommon.NewNowUTCTime()
+			b.RemoveSessionId(id)
+			switch {
+			case i < 6:
+				c.pending.Add(1)
+				late = append(late, c)
+			case i < 16:
+				c.dirty.Store(true)
+			}
+		}
+		for _, c := range late {
+			c.complete(1, 1)
+		}
+		status.Store(http.StatusServiceUnavailable)
+		if !b.reportRecent() || len(reports) != 1 {
+			t.Fatal("expected retries to stop on a Core outage")
+		}
+		<-reports
+		status.Store(0)
+		if b.reportRecent() || len(reports) != 10 {
+			t.Fatalf("unexpected heartbeat retry count: %d", len(reports))
+		}
+		recovered := 0
+		for range 10 {
+			if report := <-reports; report["command_amount"] == 1.0 && len(report) == 1 {
+				recovered++
+			}
+		}
+		b.reportRecent()
+		if recovered == 0 || len(reports) != 6 || b.needsReport() {
+			t.Fatal("pending files and recent sessions must both make progress")
+		}
+	})
+}
+
+type partialStorage struct{}
+
+func (partialStorage) TypeName() string { return "es" }
+
+func (partialStorage) BulkSave(cmds []*model.Command) error {
+	if len(cmds) == 3 {
+		// One confirmed, one unknown and one explicitly rejected.
+		return &storage.PartialBulkError{Stored: 1, Failed: cmds[2:]}
+	}
+	return nil
+}
+
+func TestPartialCommandCounts(t *testing.T) {
+	a, b := &CommandCount{}, &CommandCount{}
+	var batch []commandUpload
+	for _, count := range []*CommandCount{a, b, a, a} {
+		count.pending.Add(1)
+		batch = append(batch, commandUpload{Command: &model.Command{}, count: count})
+	}
+	last := batch[3].Command
+	u := &UploaderService{}
+	retry := u.uploadCommands(partialStorage{}, batch)
+	if len(retry) != 1 || retry[0].Command != last || a.stored.Load() != 1 || b.stored.Load() != 1 ||
+		a.pending.Load() != 1 || b.pending.Load() != 0 {
+		t.Fatal("partial write mixed sessions or retried an unconfirmed command")
+	}
+	if len(u.uploadCommands(partialStorage{}, retry)) != 0 || a.stored.Load() != 2 || a.pending.Load() != 0 {
+		t.Fatal("retry did not settle the remaining command")
+	}
+}
