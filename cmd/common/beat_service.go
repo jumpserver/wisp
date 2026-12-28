@@ -59,33 +59,59 @@ type BeatService struct {
 	sync.Mutex
 }
 
+const (
+	wsHeartbeatInterval = 30 * time.Second
+	wsReconnectDelay    = 10 * time.Second
+)
+
 func (b *BeatService) KeepHeartBeat() {
-	ws, err := b.apiClient.GetWsClient()
-	if err != nil {
-		logger.Errorf("Start ws client failed: %s", err)
-		time.Sleep(10 * time.Second)
-		go b.KeepHeartBeat()
-		return
+	for {
+		ws, err := b.apiClient.GetWsClient()
+		if err != nil {
+			logger.Errorf("Start ws client failed: %s", err)
+			time.Sleep(wsReconnectDelay)
+			continue
+		}
+		logger.Info("Start ws client success")
+		b.serveWs(ws, wsHeartbeatInterval)
+		logger.Info("Ws client closed")
+		time.Sleep(wsReconnectDelay)
 	}
-	logger.Info("Start ws client success")
-	done := make(chan struct{}, 2)
+}
+
+func (b *BeatService) serveWs(ws *websocket.Conn, interval time.Duration) {
+	b.serveWsWith(ws, interval, b.sendStatus)
+}
+
+func (b *BeatService) serveWsWith(
+	ws *websocket.Conn,
+	interval time.Duration,
+	sendStatus func(*websocket.Conn) error,
+) {
+	defer ws.Close()
+	done := make(chan struct{})
 	go b.receiveWsTask(ws, done)
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	if err1 := b.sendStatus(ws); err1 != nil {
+
+	closeAndWait := func() {
+		_ = ws.Close()
+		<-done
+	}
+	if err1 := sendStatus(ws); err1 != nil {
 		logger.Errorf("Ws client send heartbeat data failed: %s", err1)
+		closeAndWait()
+		return
 	}
 	for {
 		select {
 		case <-done:
-			logger.Info("Ws client closed")
-			time.Sleep(10 * time.Second)
-			go b.KeepHeartBeat()
 			return
 		case <-ticker.C:
-			if err1 := b.sendStatus(ws); err1 != nil {
+			if err1 := sendStatus(ws); err1 != nil {
 				logger.Errorf("Ws client write stat data failed: %s", err1)
-				continue
+				closeAndWait()
+				return
 			}
 			logger.Debug("Ws client send heartbeat success")
 		}

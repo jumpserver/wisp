@@ -1,8 +1,10 @@
 package forward
 
 import (
+	"errors"
 	"io"
 	"net"
+	"sync"
 
 	"golang.org/x/crypto/ssh"
 
@@ -14,12 +16,27 @@ type SSHForward struct {
 	DstAddr  string
 	BindHost string
 
-	ln   net.Listener
-	addr *net.TCPAddr
+	mu     sync.Mutex
+	ln     net.Listener
+	addr   *net.TCPAddr
+	closed bool
 }
 
+var ErrAlreadyStarted = errors.New("ssh forward already started")
+
 func (s *SSHForward) Start() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return net.ErrClosed
+	}
+	if s.ln != nil {
+		s.mu.Unlock()
+		return ErrAlreadyStarted
+	}
 	bindHost := s.BindHost
+	s.mu.Unlock()
+
 	if bindHost == "" {
 		bindHost = "127.0.0.1"
 	}
@@ -27,23 +44,54 @@ func (s *SSHForward) Start() error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return net.ErrClosed
+	}
+	if s.ln != nil {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return ErrAlreadyStarted
+	}
 	s.ln = ln
-	go s.run()
+	s.mu.Unlock()
+	go s.run(ln)
 	return nil
 }
 
 func (s *SSHForward) GetTCPAddr() *net.TCPAddr {
-	return s.ln.Addr().(*net.TCPAddr)
+	s.mu.Lock()
+	ln := s.ln
+	s.mu.Unlock()
+	if ln == nil {
+		return nil
+	}
+	addr, _ := ln.Addr().(*net.TCPAddr)
+	return addr
 }
 
 func (s *SSHForward) Stop() {
-	if s.ln != nil {
-		if err := s.ln.Close(); err != nil {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	ln := s.ln
+	client := s.Client
+	s.mu.Unlock()
+
+	if ln != nil {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			logger.Error(err)
 		}
 	}
-	if err := s.Client.Close(); err != nil {
-		logger.Error(err)
+	if client != nil {
+		if err := client.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			logger.Error(err)
+		}
 	}
 }
 
@@ -51,12 +99,12 @@ func (s *SSHForward) String() string {
 	return s.DstAddr
 }
 
-func (s *SSHForward) run() {
+func (s *SSHForward) run(ln net.Listener) {
 	for {
-		conn, err := s.ln.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
-			if err != net.ErrClosed {
-				logger.Errorf("listen %s accept failed: %v", s.ln.Addr(), err)
+			if !errors.Is(err, net.ErrClosed) {
+				logger.Errorf("listen %s accept failed: %v", ln.Addr(), err)
 			}
 			return
 		}
@@ -66,6 +114,10 @@ func (s *SSHForward) run() {
 
 func (s *SSHForward) forward(conn net.Conn) {
 	defer conn.Close()
+	if s.Client == nil {
+		logger.Errorf("ssh.Dial %s failed: nil ssh client\n", s.DstAddr)
+		return
+	}
 	proxyCon, err := s.Client.Dial("tcp", s.DstAddr)
 	if err != nil {
 		logger.Errorf("ssh.Dial %s failed: %s\n", s.DstAddr, err)
