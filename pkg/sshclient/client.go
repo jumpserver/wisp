@@ -35,15 +35,21 @@ func (cfg *Config) AuthMethods() []ssh.AuthMethod {
 	if cfg.Password != "" {
 		authMethods = append(authMethods, ssh.Password(cfg.Password))
 	}
-	if cfg.keyboardAuth == nil {
-		cfg.keyboardAuth = func(user, instruction string, questions []string, echos []bool) (answers []string, err error) {
+	keyboardAuth := cfg.keyboardAuth
+	if keyboardAuth == nil {
+		password := cfg.Password
+		keyboardAuth = func(user, instruction string, questions []string, echos []bool) (answers []string, err error) {
 			if len(questions) == 0 {
 				return []string{}, nil
 			}
-			return []string{cfg.Password}, nil
+			answers = make([]string, len(questions))
+			for i := range questions {
+				answers[i] = password
+			}
+			return answers, nil
 		}
 	}
-	authMethods = append(authMethods, ssh.KeyboardInteractive(cfg.keyboardAuth))
+	authMethods = append(authMethods, ssh.KeyboardInteractive(keyboardAuth))
 
 	return authMethods
 }
